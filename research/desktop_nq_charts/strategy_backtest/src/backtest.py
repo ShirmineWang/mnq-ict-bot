@@ -9,7 +9,7 @@ import pandas as pd
 
 from src.fvg import find_fvgs
 from src.market_structure import alternate_swings, find_swings
-from src.signals import build_signals, find_mss_events
+from src.signals import build_signals, find_mss_events, in_macro_window
 
 SESSION_START = "08:00"
 SESSION_END = "11:30"
@@ -125,7 +125,23 @@ def run_backtest(
     entry_mode: str = "fvg_retrace",
     fvg_entry_point: str = "edge",
     fvg_stop_mode: str = "sweep",
+    killzone_windows: list[tuple[str, str]] | None = None,
+    daily_bias_map: dict | None = None,
 ) -> list[Trade]:
+    """
+    killzone_windows: 和 require_macro 的用法一样——不缩小 session_start/session_end
+    的结构探测范围(swing/sweep/MSS/FVG 仍然用完整 session 算,保留足够的历史摆动点
+    上下文),只在信号生成之后,按 sig.mss_time 是否落在这些时间窗口内做事后过滤。
+    这是为了修复之前直接把 session_start/session_end 收窄到银弹1小时窗口本身
+    (比如 10:00-11:00)导致的 bug:那样会让 find_swings/find_mss_events 只能看到
+    窗口内这一小时的K线,丢失窗口开始前已经形成的摆动结构,严重低估真实信号数量,
+    STRATEGY.md 里 v3 系列"严格银弹窗口"的历史数字就是这样跑出来、且事后验证对不上的。
+    用这个参数配合更宽的 session_start/session_end(比如整个 RTH)才是正确用法。
+    daily_bias_map: {date: (prev_high, prev_low)},来自 trend.py 的
+    compute_ict_daily_bias——真正的"前一交易日区间"版本,而不是
+    require_discount_premium 用的"本次扫荡腿区间"版本。按 sig.entry 相对这个区间的
+    premium/discount 过滤方向,同样是事后过滤,不影响信号生成本身。
+    """
     trades = []
     dates = sorted(set(df.index.date))
 
@@ -172,6 +188,18 @@ def run_backtest(
         for sig in sigs:
             if require_macro and not sig.in_macro:
                 continue
+            if killzone_windows is not None and not in_macro_window(sig.mss_time, killzone_windows):
+                continue
+            if daily_bias_map is not None:
+                bias = daily_bias_map.get(sig.mss_time.date())
+                if bias is None:
+                    continue
+                prev_high, prev_low = bias
+                equilibrium = (prev_high + prev_low) / 2
+                if sig.direction == "bullish" and sig.entry > equilibrium:
+                    continue
+                if sig.direction == "bearish" and sig.entry < equilibrium:
+                    continue
             trades.append(
                 simulate_fill_and_outcome(session, sig, day_end, require_reaction, max_fill_delay, instant_fill)
             )
