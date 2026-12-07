@@ -29,14 +29,39 @@ overlapping artifacts from the same trading practice**, not duplicates.
   and the "some sessions are too choppy to trade" filter all match across both
   sources.
 
+## ⚠️ Correction (found on independent re-verification — read this before the "highlights" below)
+
+A second (cloud) session pulled this project and actually *ran* the code to verify
+the v3.3 "current best" numbers below, rather than taking the write-up on faith.
+They don't reproduce: `run_backtest`'s `session_start`/`session_end` params, when
+narrowed to a 1-hour Silver Bullet window, were also narrowing the swing/sweep/MSS
+*detection* context itself (not just filtering which signals count) — starving
+detection of the pre-window structure it needs and badly undercounting real
+signals. Separately, the "ICT Daily Bias" filter credited below as the single
+biggest improvement was never actually wired into the pipeline — `trend.py`
+defines `compute_ict_daily_bias` (the real previous-day-range version) but nothing
+ever calls it; the filter that *was* wired in (`require_discount_premium`, using
+the current trade's own swept-leg range) is a different, weaker mechanism.
+
+Both are now fixed in `strategy_backtest/src/backtest.py`. The reconciled,
+actually-reproducible numbers are in **STRATEGY.md's "⚠️ 对账修正" section at the
+bottom** — short version: the verified baseline (Silver Bullet AM/PM windows,
+fib-half-leg target, no daily bias, no fill timeout) is **117 trades / 3.6 years,
+45.3% win rate, +20.0R total**, and the real Daily Bias filter *hurts* results
+(+20.0R → +5.0R) rather than helping — the opposite of what's claimed below. The
+v3.4–v3.6 refinements (hybrid entry, fill-timeout sweep, entry/stop variants) were
+all tested under the broken windowing and have **not** been re-verified yet — don't
+treat their numbers as reliable until someone reruns them with `killzone_windows`.
+
 ## Full write-up: see `strategy_backtest/`
 
 Rather than re-deriving the chart-markup conventions here, the complete analysis —
 every concept extracted from these screenshots, mapped to what actually got
 implemented and backtested — is in **`strategy_backtest/docs/STRATEGY.md`**. That
-document is the single source of truth and is organized as a changelog (v1 → v3.6),
-each version stating what was tried, the exact backtest numbers, and what was kept
-vs. reverted. Highlights:
+document is organized as a changelog (v1 → v3.6), each version stating what was
+tried, the exact backtest numbers, and what was kept vs. reverted — **but see the
+correction above first; the v3.3+ headline numbers in the "highlights" just below
+are the ones that turned out not to reproduce**:
 
 - **Core model**: liquidity sweep → MSS (Market Structure Shift) → FVG forms in the
   displacement leg → retrace-into-FVG entry → stop beyond the sweep → target =
