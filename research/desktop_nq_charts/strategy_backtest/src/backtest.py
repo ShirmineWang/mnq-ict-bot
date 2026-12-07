@@ -217,8 +217,14 @@ def run_backtest_hybrid(
     session_start: str = SESSION_START,
     session_end: str = SESSION_END,
     switch_after: pd.Timedelta = pd.Timedelta(minutes=30),
+    killzone_windows: list[tuple[str, str]] | None = None,
+    daily_bias_map: dict | None = None,
 ) -> list[Trade]:
     """
+    killzone_windows / daily_bias_map:和 run_backtest 里的用法一样——事后按
+    sig.mss_time / sig.entry 过滤,不收窄 session_start/session_end 本身的探测范围
+    (见 run_backtest 的同名参数注释,这里之前漏加了同样的修复)。
+
     每个MSS事件优先按"等回踩FVG"打(斐波那契半腿目标,已验证62.9%胜率的配置);
     如果在 switch_after 时长内没等到回踩,放弃等待,改用"放弃那一刻的实时价格"直接
     入场接住(最近前高前低目标)——注意是放弃那一刻的实时价格,不是MSS确认时刻的旧
@@ -280,19 +286,40 @@ def run_backtest_hybrid(
         # 不行再直接入场"的流程——不能要求必须先通过斐波那契目标的盈亏比门槛才有
         # 资格尝试立即入场兜底,那样会漏掉"斐波那契目标盈亏比不够、但最近前高前低
         # 目标盈亏比够"的事件。
+        def passes_bias(sig_entry: float, direction: str, mss_time: pd.Timestamp) -> bool:
+            # 每种入场方式(回踩 vs 直接入场)用自己的成交价各自判断premium/discount,
+            # 两者成交价不同,不能用其中一个的判断结果代替另一个。
+            if daily_bias_map is None:
+                return True
+            bias = daily_bias_map.get(mss_time.date())
+            if bias is None:
+                return False
+            prev_high, prev_low = bias
+            equilibrium = (prev_high + prev_low) / 2
+            if direction == "bullish" and sig_entry > equilibrium:
+                return False
+            if direction == "bearish" and sig_entry < equilibrium:
+                return False
+            return True
+
         all_keys = set(retrace_by_key) | set(immediate_by_key)
         for key in all_keys:
+            sweep_time, mss_time, direction = key
+            if killzone_windows is not None and not in_macro_window(mss_time, killzone_windows):
+                continue
+
             retrace_sig = retrace_by_key.get(key)
-            if retrace_sig is not None:
+            trade = None
+            if retrace_sig is not None and passes_bias(retrace_sig.entry, direction, mss_time):
                 trade = simulate_fill_and_outcome(session, retrace_sig, day_end, False, switch_after, False)
                 if trade.filled:
                     trades.append(trade)
                     continue
             fallback_sig = immediate_by_key.get(key)
-            if fallback_sig is not None:
+            if fallback_sig is not None and passes_bias(fallback_sig.entry, direction, mss_time):
                 trades.append(simulate_fill_and_outcome(session, fallback_sig, day_end, False, None, True))
-            elif retrace_sig is not None:
-                trades.append(trade)  # 两边都不行,保留原始的"unfilled"记录
+            elif trade is not None:
+                trades.append(trade)  # 回踩没成交、直接入场又被daily bias拦住,保留原始的"unfilled"记录
 
     return trades
 
