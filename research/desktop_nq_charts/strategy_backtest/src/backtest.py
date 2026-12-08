@@ -34,6 +34,7 @@ class Trade:
     outcome: str  # 'target' / 'stop' / 'unfilled' / 'open_at_session_end'
     exit_time: pd.Timestamp | None
     r_multiple: float
+    mfe_r: float = 0.0  # 诊断用:成交后到离场为止,价格顺方向最多走到过几倍R(不管最终按什么出场)
 
 
 def simulate_fill_and_outcome(
@@ -57,6 +58,8 @@ def simulate_fill_and_outcome(
     outcome = "unfilled"
     exit_time = None
     r_multiple = 0.0
+    risk = abs(sig.entry - sig.stop)
+    mfe_r = 0.0  # 诊断字段:不影响出场逻辑本身,只记录成交后顺方向最多走到过几倍R
 
     for ts, bar in future.iterrows():
         if not filled:
@@ -69,6 +72,8 @@ def simulate_fill_and_outcome(
                 continue
 
         if sig.direction == "bullish":
+            if risk > 0:
+                mfe_r = max(mfe_r, (bar["high"] - sig.entry) / risk)
             if bar["low"] <= sig.stop:
                 outcome, exit_time = "stop", ts
                 r_multiple = -1.0
@@ -78,6 +83,8 @@ def simulate_fill_and_outcome(
                 r_multiple = sig.rr
                 break
         else:
+            if risk > 0:
+                mfe_r = max(mfe_r, (sig.entry - bar["low"]) / risk)
             if bar["high"] >= sig.stop:
                 outcome, exit_time = "stop", ts
                 r_multiple = -1.0
@@ -106,7 +113,218 @@ def simulate_fill_and_outcome(
         outcome=outcome,
         exit_time=exit_time,
         r_multiple=r_multiple,
+        mfe_r=mfe_r,
     )
+
+
+def simulate_managed_exit(
+    df: pd.DataFrame,
+    sig,
+    session_end_ts: pd.Timestamp,
+    max_fill_delay: pd.Timedelta | None = None,
+    breakeven_at_r: float | None = None,
+    trail_trigger_r: float | None = None,
+    trail_distance_r: float = 1.0,
+    partial_at_r: float | None = None,
+    partial_fraction: float = 0.5,
+    hard_target_r: float | None = None,
+) -> Trade:
+    """
+    和 simulate_fill_and_outcome 用同样的"回踩成交"模拟,但出场规则可配置:
+    - breakeven_at_r: 浮盈达到这个R数后,把止损移到入场价(保本)。None=不启用。
+    - trail_trigger_r / trail_distance_r: 浮盈达到trail_trigger_r后开始跟踪止损,
+      止损始终保持在"成交以来顺方向最高/最低点"往回trail_distance_r个R的位置,
+      只会越跟越紧(单向移动,不会松动)。None=不启用跟踪。
+    - partial_at_r / partial_fraction: 浮盈达到partial_at_r时,平掉partial_fraction
+      比例的仓位,锁定这部分的收益;剩余仓位继续按上面的保本/跟踪规则走。None=不分批。
+    - hard_target_r: 剩余仓位的硬止盈上限(达到后强制全部平仓)。None=不设上限,
+      一直跟踪到止损或session结束。
+
+    同一根K线内止损和出场条件都触发时,和原函数一样保守地认为止损先触发
+    (`risk`不等于0是前提,避免除零)。session结束时仍有仓位(没有被打止损/触发
+    止盈/触发硬止盈上限)的话,按最后一根K线收盘价结算,outcome记为
+    'open_at_session_end'。
+    """
+    future = df.loc[(df.index > sig.entry_time) & (df.index <= session_end_ts)]
+    fill_deadline = sig.entry_time + max_fill_delay if max_fill_delay is not None else None
+    risk = abs(sig.entry - sig.stop)
+    bullish = sig.direction == "bullish"
+
+    filled = False
+    fill_time = None
+    outcome = "unfilled"
+    exit_time = None
+    r_multiple = 0.0
+    mfe_r = 0.0
+
+    dynamic_stop = sig.stop
+    breakeven_done = False
+    partial_done = False
+    partial_r_realized = 0.0
+    remaining_fraction = 1.0
+    best_favorable_price = None  # 只在trail_trigger_r触发之后才开始记录
+
+    last_close = None
+    last_ts = None
+
+    for ts, bar in future.iterrows():
+        if not filled:
+            if fill_deadline is not None and ts > fill_deadline:
+                break
+            if bar["low"] <= sig.entry <= bar["high"]:
+                filled = True
+                fill_time = ts
+            else:
+                continue
+
+        last_close, last_ts = bar["close"], ts
+        if risk == 0:
+            continue
+
+        favorable_now = (bar["high"] - sig.entry) / risk if bullish else (sig.entry - bar["low"]) / risk
+        mfe_r = max(mfe_r, favorable_now)
+
+        if partial_at_r is not None and not partial_done and favorable_now >= partial_at_r:
+            partial_r_realized = partial_at_r * partial_fraction
+            remaining_fraction = 1.0 - partial_fraction
+            partial_done = True
+
+        if breakeven_at_r is not None and not breakeven_done and favorable_now >= breakeven_at_r:
+            dynamic_stop = sig.entry
+            breakeven_done = True
+
+        if trail_trigger_r is not None and favorable_now >= trail_trigger_r:
+            bar_extreme = bar["high"] if bullish else bar["low"]
+            best_favorable_price = (
+                bar_extreme if best_favorable_price is None
+                else (max(best_favorable_price, bar_extreme) if bullish else min(best_favorable_price, bar_extreme))
+            )
+            candidate_stop = (
+                best_favorable_price - trail_distance_r * risk if bullish
+                else best_favorable_price + trail_distance_r * risk
+            )
+            dynamic_stop = max(dynamic_stop, candidate_stop) if bullish else min(dynamic_stop, candidate_stop)
+
+        stop_hit = bar["low"] <= dynamic_stop if bullish else bar["high"] >= dynamic_stop
+        if stop_hit:
+            remainder_r = (dynamic_stop - sig.entry) / risk if bullish else (sig.entry - dynamic_stop) / risk
+            r_multiple = partial_r_realized + remainder_r * remaining_fraction
+            outcome, exit_time = "stop" if dynamic_stop == sig.stop else "trail_stop", ts
+            break
+
+        if hard_target_r is not None:
+            target_hit = favorable_now >= hard_target_r
+            if target_hit:
+                r_multiple = partial_r_realized + hard_target_r * remaining_fraction
+                outcome, exit_time = "target", ts
+                break
+
+    if filled and outcome == "unfilled":
+        outcome = "open_at_session_end"
+        if last_close is not None and risk > 0:
+            mtm_r = (last_close - sig.entry) / risk if bullish else (sig.entry - last_close) / risk
+            r_multiple = partial_r_realized + mtm_r * remaining_fraction
+            exit_time = last_ts
+
+    return Trade(
+        date=str(sig.mss_time.date()),
+        direction=sig.direction,
+        sweep_time=sig.sweep_time,
+        mss_time=sig.mss_time,
+        entry_time=sig.entry_time,
+        fill_time=fill_time,
+        entry=sig.entry,
+        stop=sig.stop,
+        target=sig.target,
+        rr=sig.rr,
+        in_macro=sig.in_macro,
+        filled=filled,
+        outcome=outcome,
+        exit_time=exit_time,
+        r_multiple=r_multiple,
+        mfe_r=mfe_r,
+    )
+
+
+def run_backtest_managed(
+    df: pd.DataFrame,
+    min_rr: float = 1.0,
+    swing_left: int = 3,
+    swing_right: int = 3,
+    max_legs_per_session: int | None = None,
+    session_start: str = SESSION_START,
+    session_end: str = SESSION_END,
+    killzone_windows: list[tuple[str, str]] | None = None,
+    daily_bias_map: dict | None = None,
+    fvg_entry_point: str = "edge",
+    fvg_stop_mode: str = "sweep",
+    max_fill_delay: pd.Timedelta | None = None,
+    breakeven_at_r: float | None = None,
+    trail_trigger_r: float | None = None,
+    trail_distance_r: float = 1.0,
+    partial_at_r: float | None = None,
+    partial_fraction: float = 0.5,
+    hard_target_r: float | None = None,
+) -> list[Trade]:
+    """
+    和 run_backtest 用同一套信号生成(扫荡+MSS+FVG,target_mode固定用
+    'fib_half_leg'只是为了算出初始rr/sig.target,實際出场完全由上面
+    simulate_managed_exit 的参数决定,不受target_mode里的固定止盈约束),
+    只是把出场模拟换成 simulate_managed_exit。
+    """
+    trades = []
+    dates = sorted(set(df.index.date))
+
+    for d in dates:
+        d_str = str(d)
+        if d_str in DEGRADED_DAYS:
+            continue
+        try:
+            day_start = pd.Timestamp(f"{d_str} {session_start}", tz=df.index.tz)
+            day_end = pd.Timestamp(f"{d_str} {session_end}", tz=df.index.tz)
+        except ValueError:
+            continue
+        session = df.loc[(df.index >= day_start) & (df.index <= day_end)]
+        if len(session) < 50:
+            continue
+
+        swings = find_swings(session, left=swing_left, right=swing_right)
+        alt = alternate_swings(swings)
+        if len(alt) < 3:
+            continue
+
+        events = find_mss_events(session, alt)
+        if not events:
+            continue
+
+        fvgs = find_fvgs(session)
+        sigs = build_signals(
+            session, events, fvgs, alt, min_rr=min_rr,
+            target_mode="fib_half_leg", max_legs_per_session=max_legs_per_session,
+            fvg_entry_point=fvg_entry_point, fvg_stop_mode=fvg_stop_mode,
+        )
+
+        for sig in sigs:
+            if killzone_windows is not None and not in_macro_window(sig.mss_time, killzone_windows):
+                continue
+            if daily_bias_map is not None:
+                bias = daily_bias_map.get(sig.mss_time.date())
+                if bias is None:
+                    continue
+                prev_high, prev_low = bias
+                equilibrium = (prev_high + prev_low) / 2
+                if sig.direction == "bullish" and sig.entry > equilibrium:
+                    continue
+                if sig.direction == "bearish" and sig.entry < equilibrium:
+                    continue
+            trades.append(simulate_managed_exit(
+                session, sig, day_end, max_fill_delay=max_fill_delay,
+                breakeven_at_r=breakeven_at_r, trail_trigger_r=trail_trigger_r,
+                trail_distance_r=trail_distance_r, partial_at_r=partial_at_r,
+                partial_fraction=partial_fraction, hard_target_r=hard_target_r,
+            ))
+
+    return trades
 
 
 def run_backtest(
