@@ -184,6 +184,28 @@ def simulate_managed_exit(
         favorable_now = (bar["high"] - sig.entry) / risk if bullish else (sig.entry - bar["low"]) / risk
         mfe_r = max(mfe_r, favorable_now)
 
+        # 关键:止损判定必须先用"上一根K线结束时就已经定好"的 dynamic_stop,
+        # 不能用这根K线自己的高/低先把止损往有利方向移动、再拿同一根K线的
+        # 另一侧去触发这个刚移动过的止损——那是同一根K线内的未来数据泄露
+        # (1分钟K线内到底是先摸高还是先摸低,OHLC数据根本不知道,不能假设对
+        # 自己有利的顺序)。所以本bar的出场判定全部用进入这根K线前的状态,
+        # 保本/跟踪止损/分批止盈的"更新"放到判定之后,只影响下一根K线。
+        stop_hit = bar["low"] <= dynamic_stop if bullish else bar["high"] >= dynamic_stop
+        if stop_hit:
+            remainder_r = (dynamic_stop - sig.entry) / risk if bullish else (sig.entry - dynamic_stop) / risk
+            r_multiple = partial_r_realized + remainder_r * remaining_fraction
+            outcome, exit_time = "stop" if dynamic_stop == sig.stop else "trail_stop", ts
+            break
+
+        if hard_target_r is not None:
+            target_hit = favorable_now >= hard_target_r
+            if target_hit:
+                r_multiple = partial_r_realized + hard_target_r * remaining_fraction
+                outcome, exit_time = "target", ts
+                break
+
+        # 没有在这根K线出场,才允许这根K线的高/低去更新保本/跟踪/分批状态,
+        # 从下一根K线开始生效。
         if partial_at_r is not None and not partial_done and favorable_now >= partial_at_r:
             partial_r_realized = partial_at_r * partial_fraction
             remaining_fraction = 1.0 - partial_fraction
@@ -204,20 +226,6 @@ def simulate_managed_exit(
                 else best_favorable_price + trail_distance_r * risk
             )
             dynamic_stop = max(dynamic_stop, candidate_stop) if bullish else min(dynamic_stop, candidate_stop)
-
-        stop_hit = bar["low"] <= dynamic_stop if bullish else bar["high"] >= dynamic_stop
-        if stop_hit:
-            remainder_r = (dynamic_stop - sig.entry) / risk if bullish else (sig.entry - dynamic_stop) / risk
-            r_multiple = partial_r_realized + remainder_r * remaining_fraction
-            outcome, exit_time = "stop" if dynamic_stop == sig.stop else "trail_stop", ts
-            break
-
-        if hard_target_r is not None:
-            target_hit = favorable_now >= hard_target_r
-            if target_hit:
-                r_multiple = partial_r_realized + hard_target_r * remaining_fraction
-                outcome, exit_time = "target", ts
-                break
 
     if filled and outcome == "unfilled":
         outcome = "open_at_session_end"
