@@ -219,8 +219,14 @@ def run_backtest_hybrid(
     switch_after: pd.Timedelta = pd.Timedelta(minutes=30),
     killzone_windows: list[tuple[str, str]] | None = None,
     daily_bias_map: dict | None = None,
+    fvg_entry_point: str = "edge",
+    fvg_stop_mode: str = "sweep",
 ) -> list[Trade]:
     """
+    fvg_entry_point / fvg_stop_mode:同 build_signals 里的参数,直接透传给两套信号
+    (CE中点入场对immediate_sigs没有意义,entry_mode='immediate_mss'时会被忽略,但
+    fvg_stop_mode 对两者都生效,因为止损计算在entry_mode分支之前)。
+
     killzone_windows / daily_bias_map:和 run_backtest 里的用法一样——事后按
     sig.mss_time / sig.entry 过滤,不收窄 session_start/session_end 本身的探测范围
     (见 run_backtest 的同名参数注释,这里之前漏加了同样的修复)。
@@ -273,11 +279,13 @@ def run_backtest_hybrid(
         retrace_sigs = build_signals(
             session, events, fvgs, alt, min_rr=min_rr_retrace,
             target_mode="fib_half_leg", max_legs_per_session=max_legs_per_session,
+            fvg_entry_point=fvg_entry_point, fvg_stop_mode=fvg_stop_mode,
         )
         immediate_sigs = build_signals(
             session, events, fvgs, alt, min_rr=min_rr_immediate,
             target_mode="nearest_swing", max_legs_per_session=max_legs_per_session,
             entry_mode="immediate_mss", immediate_anchor=anchor,
+            fvg_stop_mode=fvg_stop_mode,
         )
         retrace_by_key = {(s.sweep_time, s.mss_time, s.direction): s for s in retrace_sigs}
         immediate_by_key = {(s.sweep_time, s.mss_time, s.direction): s for s in immediate_sigs}
