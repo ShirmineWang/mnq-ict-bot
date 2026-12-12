@@ -263,6 +263,7 @@ def run_backtest_managed(
     session_start: str = SESSION_START,
     session_end: str = SESSION_END,
     killzone_windows: list[tuple[str, str]] | None = None,
+    require_macro: bool = False,
     daily_bias_map: dict | None = None,
     fvg_entry_point: str = "edge",
     fvg_stop_mode: str = "sweep",
@@ -279,6 +280,12 @@ def run_backtest_managed(
     'fib_half_leg'只是为了算出初始rr/sig.target,實際出场完全由上面
     simulate_managed_exit 的参数决定,不受target_mode里的固定止盈约束),
     只是把出场模拟换成 simulate_managed_exit。
+
+    require_macro:在 killzone_windows 的基础上再叠加一层过滤——不止要求
+    mss_time落在银弹1小时窗口内,还要求同时落在 ICT macro 窗口(默认每小时
+    :50-:10 和 :20-:40,见 signals.py 的 DEFAULT_MACRO_WINDOWS)内。用户自己
+    早期的截图笔记里明确提到"没在macro不做",这个过滤器之前只在 run_backtest
+    (固定止盈止损版本)里支持,这次补到 managed 版本上来验证。
     """
     trades = []
     dates = sorted(set(df.index.date))
@@ -313,6 +320,8 @@ def run_backtest_managed(
         )
 
         for sig in sigs:
+            if require_macro and not sig.in_macro:
+                continue
             if killzone_windows is not None and not in_macro_window(sig.mss_time, killzone_windows):
                 continue
             if daily_bias_map is not None:
