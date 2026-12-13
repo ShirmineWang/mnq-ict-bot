@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import pandas as pd
 
 from src.fvg import find_fvgs
-from src.market_structure import alternate_swings, find_swings
+from src.market_structure import alternate_swings, find_swings, has_equal_level
 from src.signals import build_signals, find_mss_events, in_macro_window
 
 SESSION_START = "08:00"
@@ -274,6 +274,8 @@ def run_backtest_managed(
     partial_at_r: float | None = None,
     partial_fraction: float = 0.5,
     hard_target_r: float | None = None,
+    require_equal_level: bool = False,
+    equal_level_tolerance: float = 2.0,
 ) -> list[Trade]:
     """
     和 run_backtest 用同一套信号生成(扫荡+MSS+FVG,target_mode固定用
@@ -286,6 +288,12 @@ def run_backtest_managed(
     :50-:10 和 :20-:40,见 signals.py 的 DEFAULT_MACRO_WINDOWS)内。用户自己
     早期的截图笔记里明确提到"没在macro不做",这个过滤器之前只在 run_backtest
     (固定止盈止损版本)里支持,这次补到 managed 版本上来验证。
+
+    require_equal_level / equal_level_tolerance:只接受"等高/等低点"被扫荡
+    的信号——即被扫掉的那个摆动高/低点,在 equal_level_tolerance points 范围内
+    还有至少一个同方向的更早摆动点(market_structure.py 的 has_equal_level)。
+    ICT理论认为这种位置聚集了更多止损/突破单,是更高概率的流动性目标,不是
+    随便一个单一摆动点都算数。
     """
     trades = []
     dates = sorted(set(df.index.date))
@@ -324,6 +332,10 @@ def run_backtest_managed(
                 continue
             if killzone_windows is not None and not in_macro_window(sig.mss_time, killzone_windows):
                 continue
+            if require_equal_level:
+                swept_kind = "high" if sig.direction == "bearish" else "low"
+                if not has_equal_level(swings, swept_kind, sig.sweep_price, sig.sweep_time, equal_level_tolerance):
+                    continue
             if daily_bias_map is not None:
                 bias = daily_bias_map.get(sig.mss_time.date())
                 if bias is None:

@@ -81,3 +81,27 @@ if __name__ == "__main__":
     swings = find_swings(sample, left=3, right=3)
     alt = alternate_swings(swings)
     print(alt)
+
+
+def has_equal_level(
+    swings: pd.DataFrame,
+    kind: str,
+    price: float,
+    before_time,
+    tolerance: float,
+) -> bool:
+    """
+    判断某个摆动高/低点是不是"等高/等低点"(至少还有一个同方向的摆动点,
+    价格在 tolerance 范围内,且出现在 before_time 之前)——即市场上同一个大致
+    价位被测试过不止一次,ICT理论认为这种位置聚集了更多止损/突破单,是更高
+    概率的流动性目标,不是随便一个单一摆动点。
+
+    用 find_swings 的原始输出(不是 alternate_swings 处理过的版本)——后者会把
+    连续同方向的摆动点合并成只保留最极端的那个,等高/等低点的"另一个点"信息
+    会在合并时丢失。
+    """
+    col = "swing_high" if kind == "high" else "swing_low"
+    points = swings[col].dropna()
+    points = points[points.index < before_time]
+    matches = points[(points - price).abs() <= tolerance]
+    return len(matches) >= 2
